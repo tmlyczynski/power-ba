@@ -9,7 +9,7 @@ from rich.text import Text
 from textual.app import App, ComposeResult
 from textual.containers import Horizontal, Vertical
 from textual.screen import Screen
-from textual.widgets import Button, Footer, Header, Input, Label, RichLog, Static, Switch
+from textual.widgets import Button, Footer, Header, Input, Label, RichLog, Static, Switch, TextArea
 
 from .capture import list_mic_sources, list_monitor_sources
 from .config import AppConfig, load_config, save_config
@@ -78,6 +78,9 @@ class MainMenuScreen(Screen[None]):
 class SessionScreen(Screen[None]):
     BINDINGS = [
         ("escape", "back", "Back"),
+        ("ctrl+c", "action_copy_transcript", "Copy Transcript"),
+        ("ctrl+a", "action_copy_ai", "Copy AI Log"),
+        ("v", "action_view_ai_response", "View AI Response"),
     ]
 
     def __init__(self, config: AppConfig) -> None:
@@ -87,6 +90,9 @@ class SessionScreen(Screen[None]):
         self._worker: threading.Thread | None = None
         self._running = False
         self._ai_log_block_kind: str | None = None
+        self._last_ai_response: str = ""
+        self._transcript_content: list[str] = []
+        self._ai_content: list[str] = []
 
     def compose(self) -> ComposeResult:
         yield Header(show_clock=True)
@@ -102,12 +108,12 @@ class SessionScreen(Screen[None]):
             Vertical(
                 Vertical(
                     Label("Transkrypcja", id="transcript_title"),
-                    RichLog(id="transcript_log", wrap=True, markup=False, highlight=False),
+                    TextArea(id="transcript_log", read_only=True),
                     id="transcript_pane",
                 ),
                 Vertical(
                     Label("AI - odpowiedzi", id="ai_title"),
-                    RichLog(id="ai_log", wrap=True, markup=False, highlight=False),
+                    TextArea(id="ai_log", read_only=True),
                     id="ai_pane",
                 ),
                 id="logs",
@@ -133,6 +139,28 @@ class SessionScreen(Screen[None]):
             self._write_log("Wyslano komende stop (q). Poczekaj na zakonczenie sesji.")
             return
         self.app.pop_screen()
+
+    def action_copy_transcript(self) -> None:
+        import pyperclip
+        try:
+            text = "\n".join(self._transcript_content)
+            pyperclip.copy(text)
+            self._write_log("[System] Transkrypcja skopiowana do schowka.")
+        except ImportError:
+            self._write_log("[System error] pyperclip not installed. Use: pip install pyperclip")
+        except Exception as e:
+            self._write_log(f"[System error] Copy failed: {e}")
+
+    def action_copy_ai(self) -> None:
+        import pyperclip
+        try:
+            text = "\n".join(self._ai_content)
+            pyperclip.copy(text)
+            self._write_log("[System] Odpowiedzi AI skopiowane do schowka.")
+        except ImportError:
+            self._write_log("[System error] pyperclip not installed. Use: pip install pyperclip")
+        except Exception as e:
+            self._write_log(f"[System error] Copy failed: {e}")
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
         raw = event.value.strip()
@@ -173,31 +201,43 @@ class SessionScreen(Screen[None]):
         self.app.call_from_thread(self._write_log, message)
 
     def _write_log(self, message: str) -> None:
-        transcript_widget = self.query_one("#transcript_log", RichLog)
-        ai_widget = self.query_one("#ai_log", RichLog)
-
         for line in message.splitlines() or [""]:
             stripped = line.strip()
 
             # Blank lines reset any ai block state and are written to both panes
             if not stripped:
                 self._ai_log_block_kind = None
-                transcript_widget.write(Text(""))
-                ai_widget.write(Text(""))
+                self._transcript_content.append("")
+                self._ai_content.append("")
                 continue
 
             # Command echoes (user input) go to AI pane
             if stripped.startswith(">"):
-                ai_widget.write(self._style_ai_line(line))
+                self._ai_content.append(line)
                 continue
 
             # Transcript lines: timestamp + label (e.g. [12:00:00] [JA] ...)
             if stripped.startswith("[") and "] [" in stripped:
-                transcript_widget.write(self._style_transcript_line(line))
+                self._transcript_content.append(line)
                 continue
 
+            # Track last AI response for viewer
+            if stripped.startswith("[AI"):
+                self._last_ai_response = message
+
             # All other messages (AI, system) go to AI pane
-            ai_widget.write(self._style_ai_line(line))
+            self._ai_content.append(line)
+        
+        self._refresh_text_areas()
+
+    def _refresh_text_areas(self) -> None:
+        try:
+            transcript_widget = self.query_one("#transcript_log", TextArea)
+            ai_widget = self.query_one("#ai_log", TextArea)
+            transcript_widget.text = "\n".join(self._transcript_content)
+            ai_widget.text = "\n".join(self._ai_content)
+        except Exception:
+            pass
 
     def _style_log_line(self, line: str) -> Text:
         # Deprecated: keep for compatibility; route through new stylers
@@ -245,6 +285,12 @@ class SessionScreen(Screen[None]):
             return Text(line, style="cyan")
 
         return Text(line, style="white")
+
+    def action_view_ai_response(self) -> None:
+        if not self._last_ai_response.strip():
+            self._write_log("[System] Brak odpowiedzi AI do wyswietlenia.")
+            return
+        self.app.push_screen(AiResponseViewerScreen(self._last_ai_response))
 
 
 class SourcePickerScreen(Screen[str | None]):
@@ -608,6 +654,24 @@ class PowerBATui(App[None]):
         dock: bottom;
     }
 
+    #viewer_pane {
+        width: 100%;
+        height: 100%;
+        padding: 1 2;
+        border: round #4f7f6f;
+    }
+
+    #viewer_title {
+        text-style: bold;
+        color: #9be5c2;
+        margin-bottom: 1;
+    }
+
+    #response_text {
+        border: round #3f5f56;
+        height: 1fr;
+    }
+
     Button {
         margin: 0 0 1 0;
     }
@@ -631,6 +695,43 @@ def _safe_int(value: str, fallback: int) -> int:
         return int(raw)
     except ValueError:
         return fallback
+
+
+class AiResponseViewerScreen(Screen[None]):
+    BINDINGS = [
+        ("escape", "action_back", "Back"),
+        ("ctrl+c", "action_copy", "Copy"),
+    ]
+
+    def __init__(self, response: str) -> None:
+        super().__init__()
+        self._response = response
+
+    def compose(self) -> ComposeResult:
+        yield Header(show_clock=True)
+        yield Vertical(
+            Label("Last AI Response (Enter to copy, ESC to close)", id="viewer_title"),
+            TextArea(
+                text=self._response,
+                read_only=True,
+                id="response_text",
+            ),
+            id="viewer_pane",
+        )
+        yield Footer()
+
+    def action_back(self) -> None:
+        self.app.pop_screen()
+
+    def action_copy(self) -> None:
+        import pyperclip
+        try:
+            pyperclip.copy(self._response)
+            self.app.notify("Odpowiedz AI skopiowana do schowka!", timeout=2)
+        except ImportError:
+            self.app.notify("pyperclip not installed", severity="error", timeout=2)
+        except Exception as e:
+            self.app.notify(f"Copy failed: {e}", severity="error", timeout=2)
 
 
 def launch_tui(config_path: Path) -> str:

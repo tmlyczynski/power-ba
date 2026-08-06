@@ -308,6 +308,7 @@ class JsonlLogger:
 
     def close(self) -> None:
         with self._lock:
+            self._file.flush()
             self._file.close()
 
 
