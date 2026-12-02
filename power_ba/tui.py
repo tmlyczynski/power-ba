@@ -232,12 +232,28 @@ class SessionScreen(Screen[None]):
 
     def _refresh_text_areas(self) -> None:
         try:
-            transcript_widget = self.query_one("#transcript_log", TextArea)
-            ai_widget = self.query_one("#ai_log", TextArea)
-            transcript_widget.text = "\n".join(self._transcript_content)
-            ai_widget.text = "\n".join(self._ai_content)
+            self._append_new_lines(self.query_one("#transcript_log", TextArea), self._transcript_content)
+            self._append_new_lines(self.query_one("#ai_log", TextArea), self._ai_content)
         except Exception:
             pass
+
+    @staticmethod
+    def _append_new_lines(widget: TextArea, lines: list[str]) -> None:
+        # Replacing .text resets cursor and scroll to the top; appending keeps the user's position.
+        full = "\n".join(lines)
+        current = widget.text
+        if full == current:
+            return
+        scroll_y = widget.scroll_y
+        at_bottom = scroll_y >= widget.max_scroll_y
+        if full.startswith(current):
+            widget.insert(full[len(current):], widget.document.end)
+        else:
+            widget.text = full
+        if at_bottom:
+            widget.scroll_end(animate=False)
+        else:
+            widget.scroll_to(y=scroll_y, animate=False)
 
     def _style_log_line(self, line: str) -> Text:
         # Deprecated: keep for compatibility; route through new stylers
