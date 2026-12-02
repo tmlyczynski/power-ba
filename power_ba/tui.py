@@ -118,9 +118,13 @@ class SessionScreen(Screen[None]):
                 ),
                 id="logs",
             ),
-            Input(
-                placeholder="Wpisz komende (g, a doprecyzuj..., lang en, style tylko ryzyka, ctx 20m, q)",
-                id="session_input",
+            Horizontal(
+                Input(
+                    placeholder="Wpisz komende (g, a doprecyzuj..., lang en, style tylko ryzyka, ctx 20m, q)",
+                    id="session_input",
+                ),
+                Button("Odpowiedz (ra)", id="ra_button", variant="primary"),
+                id="session_input_row",
             ),
             id="session_view",
         )
@@ -179,6 +183,14 @@ class SessionScreen(Screen[None]):
                 pass
             return
 
+        self._send_command(raw)
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "ra_button":
+            self._send_command("ra")
+            self.query_one("#session_input", Input).focus()
+
+    def _send_command(self, raw: str) -> None:
         self._write_log(f"> {raw}")
         self._commands.put(raw)
 
@@ -666,8 +678,17 @@ class PowerBATui(App[None]):
         height: 100%;
     }
 
-    #session_input {
+    #session_input_row {
         dock: bottom;
+        height: auto;
+    }
+
+    #session_input {
+        width: 1fr;
+    }
+
+    #ra_button {
+        margin: 0;
     }
 
     #viewer_pane {
