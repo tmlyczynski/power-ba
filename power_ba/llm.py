@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
+
+TextCallback = Callable[[str], None]
 
 
 class LlmClient:
@@ -9,6 +12,7 @@ class LlmClient:
         prompt_payload: str,
         ai_language: str = "pl",
         style_instruction: str = "",
+        on_text: TextCallback | None = None,
     ) -> str:
         raise NotImplementedError
 
@@ -22,6 +26,7 @@ class DisabledLlmClient(LlmClient):
         prompt_payload: str,
         ai_language: str = "pl",
         style_instruction: str = "",
+        on_text: TextCallback | None = None,
     ) -> str:
         return f"[AI disabled] {self.reason}"
 
@@ -73,9 +78,11 @@ class OpenAiClient(LlmClient):
         prompt_payload: str,
         ai_language: str = "pl",
         style_instruction: str = "",
+        on_text: TextCallback | None = None,
     ) -> str:
+        parts: list[str] = []
         try:
-            response = self._client.responses.create(
+            stream = self._client.responses.create(
                 model=self._model,
                 input=[
                     {
@@ -84,22 +91,17 @@ class OpenAiClient(LlmClient):
                     },
                     {"role": "user", "content": prompt_payload},
                 ],
+                stream=True,
             )
+            for event in stream:
+                if event.type == "response.output_text.delta":
+                    parts.append(event.delta)
+                    if on_text is not None:
+                        on_text(event.delta)
         except Exception as exc:  # pragma: no cover
             return f"[AI error] OpenAI request failed: {exc}"
 
-        text = getattr(response, "output_text", "")
-        if text and text.strip():
-            return text.strip()
-
-        output_items = getattr(response, "output", [])
-        extracted: list[str] = []
-        for item in output_items:
-            for content in getattr(item, "content", []):
-                maybe_text = getattr(content, "text", "")
-                if maybe_text:
-                    extracted.append(maybe_text)
-        return "\n".join(extracted).strip() or "[AI] Brak odpowiedzi modelu."
+        return "".join(parts).strip() or "[AI] Brak odpowiedzi modelu."
 
 
 class AnthropicClient(LlmClient):
@@ -120,24 +122,24 @@ class AnthropicClient(LlmClient):
         prompt_payload: str,
         ai_language: str = "pl",
         style_instruction: str = "",
+        on_text: TextCallback | None = None,
     ) -> str:
+        parts: list[str] = []
         try:
-            response = self._client.messages.create(
+            with self._client.messages.stream(
                 model=self._model,
                 max_tokens=400,
                 system=_build_system_instruction(ai_language, style_instruction),
                 messages=[{"role": "user", "content": prompt_payload}],
-            )
+            ) as stream:
+                for delta in stream.text_stream:
+                    parts.append(delta)
+                    if on_text is not None:
+                        on_text(delta)
         except Exception as exc:  # pragma: no cover
             return f"[AI error] Anthropic request failed: {exc}"
 
-        extracted: list[str] = []
-        for item in response.content:
-            text = getattr(item, "text", "")
-            if text:
-                extracted.append(text)
-
-        return "\n".join(extracted).strip() or "[AI] Brak odpowiedzi modelu."
+        return "".join(parts).strip() or "[AI] Brak odpowiedzi modelu."
 
 
 def build_llm_client(

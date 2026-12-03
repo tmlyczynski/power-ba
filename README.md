@@ -32,9 +32,11 @@ Settings include:
 - whisper.cpp model path and binary path
 - mic listening on/off
 - auto interval on/off (can disable periodic generation completely)
+- auto answer on/off: answer the other side's questions as soon as they finish asking (also `start --auto-answer`)
 - question interval (default 30s, used when auto interval is on)
 - default AI context window (`20m`, `2h`, `1200`, or `all`)
 - main prompt (role prompt)
+- context file: a long `.md`/`.txt` (e.g. interview prep notes) added to every AI request; also `start --context-file path`
 - mic and monitor source
 - mic and monitor source picker from detected list (in TUI Settings)
 - default output directory
@@ -51,6 +53,7 @@ Runtime controls during session:
 - `k` list known and ignored speakers
 - `g` force immediate AI question generation (without waiting for interval)
 - `a <text>` send a custom AI request (refine or ask a new follow-up)
+- `aa` toggle auto-answer: when the other side finishes a question, AI answers it right away
 - `lang <pl|en>` change AI response language in current session
 - `style <text>` set persistent AI style for whole session
 - `style clear` clear persistent AI style
@@ -220,6 +223,8 @@ If installed with `install-whisper-arch.sh`, model is usually here:
 - Without API keys, session still runs and AI output is disabled gracefully.
 - Diarization falls back to noop mode when pyannote/token is unavailable.
 - If `stt_backend=vosk` but `vosk_model_path` is empty, app automatically falls back to `whisper_cpp` when `whisper_cpp_model_path` is configured.
+- With `whisper_cpp`, the app starts `whisper-server` (next to `whisper-cli` or on PATH) for the session, so the model stays loaded (~0.1 s per chunk instead of ~0.5 s). Without it, `whisper-cli` is used per chunk.
+- whisper.cpp audio is cut at the first pause (0.6 s of silence); `whisper_cpp_chunk_seconds` is only the maximum chunk length during continuous speech, and silence is not transcribed.
 
 ## Smoke Test
 

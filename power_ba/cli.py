@@ -80,6 +80,11 @@ def start(
     config_path: Path = typer.Option(DEFAULT_CONFIG_PATH, "--config", help="Path to config YAML"),
     question_interval: int | None = typer.Option(None, "--question-interval", help="Seconds between AI question generation"),
     auto_interval: bool | None = typer.Option(None, "--auto-interval/--no-auto-interval", help="Enable or disable automatic interval generation"),
+    auto_answer: bool | None = typer.Option(
+        None,
+        "--auto-answer/--no-auto-answer",
+        help="Answer questions from the other side as soon as they are asked",
+    ),
     provider: str | None = typer.Option(None, "--provider", help="openai or anthropic"),
     model: str | None = typer.Option(None, "--model", help="LLM model name"),
     ai_language: str | None = typer.Option(None, "--ai-language", help="AI response language: pl or en"),
@@ -95,6 +100,11 @@ def start(
         help="Save transcript and AI logs to jsonl",
     ),
     output: Path | None = typer.Option(None, "--output", help="Output directory for wav/jsonl logs"),
+    context_file: Path | None = typer.Option(
+        None,
+        "--context-file",
+        help="Text/markdown file added to every AI request as background context",
+    ),
     dry_run: bool = typer.Option(False, "--dry-run", help="Run with simulated transcripts"),
     max_runtime: int | None = typer.Option(None, "--max-runtime", help="Stop automatically after N seconds"),
     no_controls: bool = typer.Option(False, "--no-controls", help="Disable interactive runtime controls"),
@@ -109,6 +119,8 @@ def start(
             runtime_config.question_interval_enabled = True
     if auto_interval is not None:
         runtime_config.question_interval_enabled = auto_interval
+    if auto_answer is not None:
+        runtime_config.auto_answer_enabled = auto_answer
     if provider is not None:
         runtime_config.provider = provider.strip().lower()
     if model is not None and model.strip():
@@ -129,6 +141,8 @@ def start(
         runtime_config.save_audio_by_default = save_audio
     if save_transcript is not None:
         runtime_config.save_transcript_by_default = save_transcript
+    if context_file is not None:
+        runtime_config.context_file = str(context_file)
 
     runtime_config.sanitize()
 

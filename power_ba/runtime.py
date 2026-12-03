@@ -134,12 +134,22 @@ class RuntimeState:
     ignored_speakers: set[str] = field(default_factory=set)
     known_speakers: set[str] = field(default_factory=set)
     recent_answer_requests: list[int | None] = field(default_factory=list)
+    auto_answer: bool = False
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     def toggle_pause(self) -> bool:
         with self._lock:
             self.paused = not self.paused
             return self.paused
+
+    def toggle_auto_answer(self) -> bool:
+        with self._lock:
+            self.auto_answer = not self.auto_answer
+            return self.auto_answer
+
+    def is_auto_answer(self) -> bool:
+        with self._lock:
+            return self.auto_answer
 
     def toggle_mic(self) -> bool:
         with self._lock:
@@ -288,6 +298,34 @@ class RuntimeState:
             return sorted(self.ignored_speakers)
 
 
+NO_QUESTION_MARKER = "NO_QUESTION"
+TURN_PAUSE_SECONDS = 1.0
+
+
+@dataclass
+class RemoteTurn:
+    """Collects remote speech until the speaker pauses, so a question split across STT chunks is answered once."""
+
+    pause_seconds: float
+    _parts: list[str] = field(default_factory=list)
+    _last_at: float = 0.0
+
+    def add(self, text: str, now: float) -> None:
+        cleaned = text.strip()
+        if cleaned:
+            self._parts.append(cleaned)
+            self._last_at = now
+
+    def pop_finished(self, now: float) -> str | None:
+        if not self._parts:
+            return None
+        if not self._parts[-1].endswith("?") and now - self._last_at < self.pause_seconds:
+            return None
+        text = " ".join(self._parts)
+        self._parts.clear()
+        return text
+
+
 class JsonlLogger:
     def __init__(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -330,6 +368,7 @@ def _print_controls_help(
     _emit(emit, "  g          generate AI questions now (manual trigger)")
     _emit(emit, "  a <text>   send custom AI query / refine follow-up")
     _emit(emit, "  ra [<20s|2m|Xh|all>]  answer direct questions from recent context (default 2m)")
+    _emit(emit, "  aa         auto-answer questions as soon as the other side asks (on/off)")
     _emit(emit, "  lang <pl|en> set AI response language")
     _emit(emit, "  style <text> set persistent AI style for this session")
     _emit(emit, "  ctx <20m|2h|1200|all> set AI context time window")
@@ -377,6 +416,7 @@ def run_session(
     state = RuntimeState(
         mic_enabled=config.mic_listening_enabled,
         ai_language=config.ai_language,
+        auto_answer=config.auto_answer_enabled,
     )
     required_window = question_interval if question_interval_enabled else 60
     initial_context_window = _resolve_initial_context_window(
@@ -440,6 +480,10 @@ def run_session(
     if not controls_enabled:
         _emit(emit, "Interactive controls disabled. Use CLI flags to control runtime.")
 
+    main_prompt = _with_context_file(config.main_prompt, config.context_file, emit)
+    if config.provider == "openai" and main_prompt != config.main_prompt:
+        _warm_up_prompt_cache(llm_client, main_prompt, state)
+
     start_time = time.time()
     next_question_time = start_time + question_interval if question_interval_enabled else None
 
@@ -450,7 +494,7 @@ def run_session(
                 context=context,
                 llm_client=llm_client,
                 logger=logger,
-                main_prompt=config.main_prompt,
+                main_prompt=main_prompt,
                 question_interval=question_interval,
                 question_interval_enabled=question_interval_enabled,
                 controls_enabled=controls_enabled,
@@ -469,7 +513,7 @@ def run_session(
                 diarizer=diarizer,
                 llm_client=llm_client,
                 logger=logger,
-                main_prompt=config.main_prompt,
+                main_prompt=main_prompt,
                 question_interval=question_interval,
                 question_interval_enabled=question_interval_enabled,
                 controls_enabled=controls_enabled,
@@ -487,6 +531,21 @@ def run_session(
             logger.close()
 
     _emit(emit, "Session stopped.")
+
+
+def _with_context_file(main_prompt: str, context_file: str, emit: OutputEmitter) -> str:
+    if not context_file:
+        return main_prompt
+
+    path = Path(context_file).expanduser()
+    try:
+        content = path.read_text(encoding="utf-8").strip()
+    except OSError as exc:
+        _emit(emit, f"Context file not loaded ({exc}). Continuing without it.")
+        return main_prompt
+
+    _emit(emit, f"Context file loaded: {path} ({len(content)} chars).")
+    return f"{main_prompt.strip()}\n\nBACKGROUND CONTEXT (from {path.name}):\n{content}"
 
 
 def _resolve_output_directory(config: AppConfig, output_dir_override: Path | None) -> Path | None:
@@ -535,6 +594,7 @@ def _run_live_session(
     )
 
     stt_backend = _resolve_stt_backend_with_fallback(config, emit=emit)
+    remote_turn = RemoteTurn(pause_seconds=TURN_PAUSE_SECONDS)
 
     try:
         stt_engine = build_stt_engine(
@@ -652,6 +712,10 @@ def _run_live_session(
                             speaker_label=speaker_label,
                             emit=emit,
                         )
+                        if event.source == "remote":
+                            remote_turn.add(event.text, time.time())
+
+            _maybe_auto_answer(remote_turn, state, context, main_prompt, llm_client, logger, emit)
 
             if state.consume_force_generation_request():
                 _emit_questions(
@@ -708,6 +772,7 @@ def _run_live_session(
                 )
     finally:
         capture.stop()
+        stt_engine.close()
 
 
 def _run_dry_session(
@@ -739,6 +804,7 @@ def _run_dry_session(
 
     index = 0
     next_phrase_time = start_time
+    remote_turn = RemoteTurn(pause_seconds=TURN_PAUSE_SECONDS)
     next_question_time = start_time + question_interval if question_interval_enabled else None
     next_controls_reminder = (
         time.time() + CONTROL_REMINDER_SECONDS if controls_enabled and show_controls_help else None
@@ -815,6 +881,10 @@ def _run_dry_session(
                 if speaker_label:
                     state.register_speaker(speaker_label)
                 _handle_transcript(source, text, context, logger, speaker_label=speaker_label, emit=emit)
+                if source == "remote":
+                    remote_turn.add(text, now)
+
+        _maybe_auto_answer(remote_turn, state, context, main_prompt, llm_client, logger, emit)
 
         if state.consume_force_generation_request():
             _emit_questions(
@@ -903,21 +973,59 @@ def _emit_questions(
 
     def _worker(prompt_payload: str) -> None:
         try:
-            answer = llm_client.generate_questions(
-                prompt_payload,
-                ai_language=ai_language,
-                style_instruction=style_instruction,
-            )
+            answer = _stream_ai_block(llm_client, prompt_payload, ai_language, style_instruction, "AI QUESTIONS", emit)
         except Exception as exc:  # pragma: no cover - network/LLM errors
             _emit(emit, f"[AI error] Generation failed: {exc}")
             return
 
-        _emit(emit, "\n[AI QUESTIONS]\n" + answer + "\n")
         if logger is not None:
             logger.log("ai_questions", {"text": answer})
 
     thread = threading.Thread(target=_worker, args=(payload,), daemon=True)
     thread.start()
+
+
+def _maybe_auto_answer(
+    remote_turn: RemoteTurn,
+    state: RuntimeState,
+    context: ConversationContext,
+    main_prompt: str,
+    llm_client: LlmClient,
+    logger: JsonlLogger | None,
+    emit: OutputEmitter,
+) -> None:
+    turn = remote_turn.pop_finished(time.time())
+    if turn is None or not state.is_auto_answer():
+        return
+
+    ai_language = state.get_ai_language()
+    if ai_language == "en":
+        query = (
+            f'The other person just said: "{turn}"\n'
+            "If this is a question or a request addressed to me, write the answer I should give now: "
+            "2-4 short sentences, ready to say out loud. "
+            f"If it is not a question or request, reply with only: {NO_QUESTION_MARKER}"
+        )
+    else:
+        query = (
+            f'Druga strona wlasnie powiedziala: "{turn}"\n'
+            "Jesli to pytanie lub prosba skierowana do mnie, napisz odpowiedz, ktora powinienem teraz dac: "
+            "2-4 krotkie zdania, gotowe do powiedzenia na glos. "
+            f"Jesli to nie pytanie ani prosba, odpowiedz tylko: {NO_QUESTION_MARKER}"
+        )
+
+    _emit_custom_query_response(
+        query=query,
+        context=context,
+        main_prompt=main_prompt,
+        llm_client=llm_client,
+        logger=logger,
+        ai_language=ai_language,
+        style_instruction=state.get_ai_style_instruction(),
+        emit=emit,
+        header="AI AUTO ANSWER",
+        log_event="ai_auto_answer",
+    )
 
 
 def _drain_custom_query_requests(
@@ -1012,16 +1120,13 @@ def _emit_recent_answers(
 
     def _worker(prompt_payload: str, win: int | None) -> None:
         try:
-            answer = llm_client.generate_questions(
-                prompt_payload,
-                ai_language=ai_language,
-                style_instruction=style_instruction,
+            answer = _stream_ai_block(
+                llm_client, prompt_payload, ai_language, style_instruction, "AI RECENT ANSWERS", emit
             )
         except Exception as exc:  # pragma: no cover - network/LLM errors
             _emit(emit, f"[AI error] Recent-answers generation failed: {exc}")
             return
 
-        _emit(emit, "\n[AI RECENT ANSWERS]\n" + answer + "\n")
         if logger is not None:
             logger.log("ai_recent_answers", {"window_seconds": win, "text": answer})
 
@@ -1029,21 +1134,9 @@ def _emit_recent_answers(
     thread.start()
 
 
-def _emit_custom_query_response(
-    query: str,
-    context: ConversationContext,
-    main_prompt: str,
-    llm_client: LlmClient,
-    logger: JsonlLogger | None,
-    ai_language: str,
-    style_instruction: str,
-    emit: OutputEmitter,
-) -> None:
+def _custom_query_payload(query: str, context: ConversationContext, main_prompt: str, ai_language: str) -> str:
     is_english = ai_language == "en"
-    # Build a payload for custom user queries that does NOT ask the model
-    # to propose follow-up questions (avoid mixing custom answers with
-    # the periodic "g" question-generation behaviour).
-    # Build prompt payload synchronously (snapshot) then call LLM in background
+    # Custom payload does NOT ask for follow-up questions (keeps it apart from the periodic "g" generation).
     transcript = context.render_full_transcript()
     if transcript:
         if is_english:
@@ -1070,22 +1163,36 @@ def _emit_custom_query_response(
             f"{query}\n\n"
             "Odpowiedz bezposrednio na to zapytanie i trzymaj odpowiedz praktyczna."
         )
+    return prompt_payload
+
+
+def _emit_custom_query_response(
+    query: str,
+    context: ConversationContext,
+    main_prompt: str,
+    llm_client: LlmClient,
+    logger: JsonlLogger | None,
+    ai_language: str,
+    style_instruction: str,
+    emit: OutputEmitter,
+    header: str = "AI CUSTOM RESPONSE",
+    log_event: str = "ai_custom_query",
+) -> None:
+    prompt_payload = _custom_query_payload(query, context, main_prompt, ai_language)
 
     def _worker(prompt_payload: str, user_query: str) -> None:
         try:
-            answer = llm_client.generate_questions(
-                prompt_payload,
-                ai_language=ai_language,
-                style_instruction=style_instruction,
-            )
+            answer = _stream_ai_block(llm_client, prompt_payload, ai_language, style_instruction, header, emit)
         except Exception as exc:  # pragma: no cover - network/LLM errors
             _emit(emit, f"[AI error] Custom request failed: {exc}")
             return
 
-        _emit(emit, "\n[AI CUSTOM RESPONSE]\n" + answer + "\n")
+        if _is_no_question(answer):
+            return
+
         if logger is not None:
             logger.log(
-                "ai_custom_query",
+                log_event,
                 {
                     "query": user_query,
                     "text": answer,
@@ -1094,6 +1201,67 @@ def _emit_custom_query_response(
 
     thread = threading.Thread(target=_worker, args=(prompt_payload, query), daemon=True)
     thread.start()
+
+
+_SENTENCE_END = re.compile(r"(?<!\d)[.!?](?=\s)|\n")
+
+
+def _is_no_question(text: str) -> bool:
+    return text.strip().rstrip(".") == NO_QUESTION_MARKER
+
+
+def _stream_ai_block(
+    llm_client: LlmClient,
+    prompt_payload: str,
+    ai_language: str,
+    style_instruction: str,
+    header: str,
+    emit: OutputEmitter,
+) -> str:
+    """Shows the answer sentence by sentence, so the first words appear before the model finishes."""
+    pending = ""
+    started = False
+
+    def show(text: str) -> None:
+        nonlocal started
+        text = text.strip()
+        if not text or _is_no_question(text):
+            return
+        if not started:
+            started = True
+            text = f"\n[{header}]\n{text}"
+        _emit(emit, text)
+
+    def on_text(delta: str) -> None:
+        nonlocal pending
+        pending += delta
+        ends = list(_SENTENCE_END.finditer(pending))
+        if ends:
+            cut = ends[-1].end()
+            show(pending[:cut])
+            pending = pending[cut:]
+
+    answer = llm_client.generate_questions(
+        prompt_payload,
+        ai_language=ai_language,
+        style_instruction=style_instruction,
+        on_text=on_text,
+    )
+    show(pending)
+    if not started or answer.startswith("[AI error]"):
+        show(answer)
+    return answer
+
+
+def _warm_up_prompt_cache(llm_client: LlmClient, main_prompt: str, state: RuntimeState) -> None:
+    # OpenAI caches a repeated prompt prefix; one tiny request now makes the first real answer ~3 s faster.
+    payload = _custom_query_payload("Reply with: OK", ConversationContext(), main_prompt, state.get_ai_language())
+    threading.Thread(
+        target=llm_client.generate_questions,
+        args=(payload,),
+        kwargs={"ai_language": state.get_ai_language(), "style_instruction": state.get_ai_style_instruction()},
+        daemon=True,
+    ).start()
 
 
 def _save_snapshot(
@@ -1242,6 +1410,9 @@ def _process_control_command(
 
         state.request_recent_answers(window)
         _emit(emit, f"Recent-answers requested for: {_format_context_window_spec(window)}")
+    elif cmd == "aa":
+        enabled = state.toggle_auto_answer()
+        _emit(emit, "Auto-answer ON." if enabled else "Auto-answer OFF.")
     elif cmd in {"lang", "language", "l"}:
         language_value = ""
         if len(parts) > 1:
@@ -1301,7 +1472,7 @@ def _process_control_command(
     else:
         _emit(
             emit,
-            "Unknown command. Use: h, p, m, i [sec], x <speaker>, k, g, a <text>, ra [window], "
+            "Unknown command. Use: h, p, m, i [sec], x <speaker>, k, g, a <text>, ra [window], aa, "
             "lang <pl|en>, style <text>, ctx <20m|all>, s, q",
         )
 

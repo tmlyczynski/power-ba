@@ -35,6 +35,7 @@ SESSION_COMMANDS_RIGHT_TEXT = (
     "g        pytania AI teraz\n"
     "a ...    nowe zapytanie do AI\n"
     "ra 2m    odpowiedz na pytania z ostatnich 2 min (uzyj ra 5m)\n"
+    "aa       auto-odpowiedz na pytania on/off\n"
     "lang en  jezyk AI\n"
     "style .. styl odpowiedzi AI\n"
     "s        zapisz snapshot\n"
@@ -91,6 +92,7 @@ class SessionScreen(Screen[None]):
         self._running = False
         self._ai_log_block_kind: str | None = None
         self._last_ai_response: str = ""
+        self._collecting_ai_response = False
         self._transcript_content: list[str] = []
         self._ai_content: list[str] = []
 
@@ -219,6 +221,7 @@ class SessionScreen(Screen[None]):
             # Blank lines reset any ai block state and are written to both panes
             if not stripped:
                 self._ai_log_block_kind = None
+                self._collecting_ai_response = False
                 self._transcript_content.append("")
                 self._ai_content.append("")
                 continue
@@ -233,9 +236,12 @@ class SessionScreen(Screen[None]):
                 self._transcript_content.append(line)
                 continue
 
-            # Track last AI response for viewer
+            # Streamed answers arrive sentence by sentence: collect them until the next blank line.
             if stripped.startswith("[AI"):
-                self._last_ai_response = message
+                self._last_ai_response = line
+                self._collecting_ai_response = True
+            elif self._collecting_ai_response:
+                self._last_ai_response += "\n" + line
 
             # All other messages (AI, system) go to AI pane
             self._ai_content.append(line)
@@ -289,7 +295,7 @@ class SessionScreen(Screen[None]):
             self._ai_log_block_kind = None
             return Text(line, style="bold yellow")
 
-        if stripped in {"[AI QUESTIONS]", "[AI CUSTOM RESPONSE]", "[AI RECENT ANSWERS]"}:
+        if stripped in {"[AI QUESTIONS]", "[AI CUSTOM RESPONSE]", "[AI RECENT ANSWERS]", "[AI AUTO ANSWER]"}:
             self._ai_log_block_kind = "ai"
             return Text(line, style="bold bright_cyan")
 
@@ -425,7 +431,14 @@ class SettingsScreen(Screen[None]):
             ),
             Static("Auto interval"),
             Switch(value=self._working.question_interval_enabled, id="question_interval_enabled"),
+            Static("Auto answer questions"),
+            Switch(value=self._working.auto_answer_enabled, id="auto_answer_enabled"),
             Input(value=self._working.main_prompt, id="main_prompt", placeholder="main role prompt"),
+            Input(
+                value=self._working.context_file,
+                id="context_file",
+                placeholder="context file (.md/.txt) added to every AI request",
+            ),
             Static("Monitor source", id="monitor_source_label"),
             Static(self._working.monitor_source or "(not set)", id="monitor_source_value"),
             Button("Select monitor source", id="pick_monitor_source", variant="primary"),
@@ -456,7 +469,7 @@ class SettingsScreen(Screen[None]):
             Input(
                 value=str(self._working.whisper_cpp_chunk_seconds),
                 id="whisper_cpp_chunk_seconds",
-                placeholder="whisper.cpp chunk seconds",
+                placeholder="whisper.cpp max chunk seconds (cuts earlier at a pause)",
             ),
             Input(
                 value=self._working.whisper_cpp_language,
@@ -540,6 +553,7 @@ class SettingsScreen(Screen[None]):
         self._working.openai_api_key = self.query_one("#openai_api_key", Input).value.strip()
         self._working.anthropic_api_key = self.query_one("#anthropic_api_key", Input).value.strip()
         self._working.main_prompt = self.query_one("#main_prompt", Input).value.strip()
+        self._working.context_file = self.query_one("#context_file", Input).value.strip()
         self._working.default_output_dir = self.query_one("#default_output_dir", Input).value.strip()
         self._working.ai_context_window_default = self.query_one("#ai_context_window_default", Input).value.strip()
         self._working.stt_backend = self.query_one("#stt_backend", Input).value.strip()
@@ -553,6 +567,7 @@ class SettingsScreen(Screen[None]):
         self._working.mic_listening_enabled = self.query_one("#mic_listening_enabled", Switch).value
         self._working.diarization_enabled = self.query_one("#diarization_enabled", Switch).value
         self._working.question_interval_enabled = self.query_one("#question_interval_enabled", Switch).value
+        self._working.auto_answer_enabled = self.query_one("#auto_answer_enabled", Switch).value
         self._working.save_audio_by_default = self.query_one("#save_audio_by_default", Switch).value
         self._working.save_transcript_by_default = self.query_one("#save_transcript_by_default", Switch).value
 
