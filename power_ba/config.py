@@ -68,11 +68,13 @@ class AppConfig:
     anthropic_api_key: str = ""
     mic_listening_enabled: bool = True
     question_interval_enabled: bool = True
+    auto_answer_enabled: bool = False
     question_interval_seconds: int = 30
     context_window_seconds: int = 120
     ai_context_window_default: str = ""
     ai_language: str = "pl"
     main_prompt: str = DEFAULT_MAIN_PROMPT
+    context_file: str = ""
     stt_backend: str = "vosk"
     vosk_model_path: str = ""
     whisper_cpp_model_path: str = ""
@@ -137,6 +139,7 @@ class AppConfig:
         if not self.main_prompt.strip():
             self.main_prompt = DEFAULT_MAIN_PROMPT
         self.default_output_dir = self.default_output_dir.strip()
+        self.context_file = self.context_file.strip()
 
 
 def resolve_config_path(config_path: Path | None = None) -> Path:
